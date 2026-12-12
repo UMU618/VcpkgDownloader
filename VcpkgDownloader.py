@@ -291,9 +291,10 @@ def download_asset(asset: Asset, downloads_dir: Path, curl: str) -> str:
 
     reason = "no usable URL"
     for url in asset.urls:
+        print(f"GET\t{asset.filename}\t{url}", flush=True)
         downloaded = False
         for attempt in range(2):
-            command = [curl, "-fL", "-sS", "-C", "-", "-o", str(part), url]
+            command = [curl, "-fL", "-C", "-", "-o", str(part), url]
             try:
                 result = subprocess.run(command, check=False)
             except OSError as error:
@@ -748,6 +749,8 @@ def collect_assets(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", default=os.environ.get("VCPKG_ROOT"),
                         help="vcpkg 根目录，默认取环境变量 VCPKG_ROOT")
