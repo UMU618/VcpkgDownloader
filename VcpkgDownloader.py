@@ -14,6 +14,8 @@ URL 通常不是直接写在 JSON 里的，而是 portfile.cmake 的调用参数
 --download 使用 SHA512 校验：已存在且哈希正确则跳过，不符则删除重下；下载
 写入 <filename>.part，用 curl -C - 断点续传，校验通过才改名为目标文件。
 --verify 只校验 downloads 中已存在的文件，不下载；缺失文件不报错。
+--download 配合 --copy-from DIR 时，优先从该目录复制同名文件并校验，
+  找不到或校验不通过再回退到下载。
 默认只处理当前 triplet 对应的平台分支；--all-platforms 处理所有分支。
 
 用法：
@@ -24,6 +26,7 @@ URL 通常不是直接写在 JSON 里的，而是 portfile.cmake 的调用参数
     python VcpkgDownloader.py --download --stats  # 实际下载到 %VCPKG_ROOT%\\downloads
     python VcpkgDownloader.py --port cjson --verify
     python VcpkgDownloader.py --all-platforms --stats
+    python VcpkgDownloader.py --download --copy-from D:\\cache\\vcpkg-downloads
 """
 
 from __future__ import annotations
@@ -253,8 +256,10 @@ def sha512_file(path: Path) -> Optional[str]:
     return digest.hexdigest()
 
 
-def download_asset(asset: Asset, downloads_dir: Path, curl: str) -> str:
-    """下载单个资产，返回 skip/downloaded/fail/skip_no_hash 之一。"""
+def download_asset(
+    asset: Asset, downloads_dir: Path, curl: str, copy_from: Optional[Path] = None
+) -> str:
+    """下载单个资产，返回 skip/copied/downloaded/fail/skip_no_hash 之一。"""
     target = downloads_dir / asset.filename
     part = Path(str(target) + ".part")
     expected = normalize_sha512(asset.sha512)
@@ -279,6 +284,20 @@ def download_asset(asset: Asset, downloads_dir: Path, curl: str) -> str:
         except OSError as error:
             print(f"FAIL\t{asset.filename}\tcannot remove bad file: {error}")
             return "fail"
+
+    if copy_from is not None:
+        source = copy_from / asset.filename
+        if source.is_file():
+            print(f"COPY\t{asset.filename}\t{source}", flush=True)
+            if sha512_file(source) == expected:
+                try:
+                    shutil.copyfile(source, target)
+                except OSError as error:
+                    print(f"FAIL\t{asset.filename}\tcopy failed: {error}")
+                    return "fail"
+                print(f"OK\t{asset.filename}\tcopied from {source}")
+                return "copied"
+            print(f"WARN\t{asset.filename}\tcopy-from SHA512 mismatch, falling back to download")
 
     if part.is_file() and sha512_file(part) == expected:
         try:
@@ -351,14 +370,23 @@ def dedupe_assets(assets: Sequence[Asset]) -> List[Asset]:
     return unique
 
 
-def download_assets(assets: Sequence[Asset], downloads_dir: Path) -> Optional[Dict[str, int]]:
+def download_assets(
+    assets: Sequence[Asset], downloads_dir: Path, copy_from: Optional[str] = None
+) -> Optional[Dict[str, int]]:
     curl = shutil.which("curl") or shutil.which("curl.exe")
     if not curl:
         print("找不到 curl，无法下载", file=sys.stderr)
         return None
+    copy_dir: Optional[Path] = None
+    if copy_from:
+        candidate = Path(copy_from)
+        if candidate.is_dir():
+            copy_dir = candidate
+        else:
+            print(f"WARN\t--copy-from 目录无效，忽略：{candidate}", file=sys.stderr)
     counts: Dict[str, int] = {}
     for asset in dedupe_assets(assets):
-        status = download_asset(asset, downloads_dir, curl)
+        status = download_asset(asset, downloads_dir, curl, copy_dir)
         counts[status] = counts.get(status, 0) + 1
     return counts
 
@@ -765,6 +793,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                       help="实际下载到 %%VCPKG_ROOT%%\\downloads，并按 SHA512 校验")
     mode.add_argument("--verify", action="store_true",
                       help="只校验 downloads 中已存在的文件，不下载")
+    parser.add_argument("--copy-from", metavar="DIR",
+                        help="--download 时优先从该目录复制同名文件，找不到再下载")
     parser.add_argument("--stats", action="store_true", help="在 stderr 输出统计信息")
     args = parser.parse_args(argv)
 
@@ -773,12 +803,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     root = Path(args.root)
     if not (root / "ports").is_dir():
         parser.error(f"找不到 ports 目录：{root / 'ports'}")
+    if args.copy_from and not args.download:
+        print("WARN\t--copy-from 只在 --download 时生效，已忽略", file=sys.stderr)
 
     wanted = set(args.port)
     assets, stats = collect_assets(root, wanted or None, args.all_platforms)
 
     if args.download:
-        counts = download_assets(assets, root / "downloads")
+        counts = download_assets(assets, root / "downloads", args.copy_from)
         if counts is None:
             return 2
         if args.stats:
